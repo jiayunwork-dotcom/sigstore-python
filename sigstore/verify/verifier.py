@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import logging
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import cast
 
@@ -48,10 +49,14 @@ from sigstore._internal.sct import (
 from sigstore._internal.timestamp import TimestampSource, TimestampVerificationResult
 from sigstore._internal.trust import ClientTrustConfig, KeyringPurpose, TrustedRoot
 from sigstore._utils import base64_encode_pem_cert, sha256_digest
-from sigstore.errors import VerificationError
+from sigstore.errors import Error, VerificationError
 from sigstore.hashes import Hashed
 from sigstore.models import Bundle
-from sigstore.verify.policy import VerificationPolicy
+from sigstore.verify.policy import (
+    VerificationPolicy,
+    _certificate_single_identity,
+    _SingleIdentityPolicy,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -62,6 +67,126 @@ MAX_ALLOWED_TIMESTAMP: int = 32
 # When verifying a timestamp, this threshold represents the minimum number of required
 # timestamps to consider a signature valid.
 VERIFY_TIMESTAMP_THRESHOLD: int = 1
+
+# The maximum number of roles that may participate in a quorum verification.
+MAX_QUORUM_ROLES: int = 12
+
+
+def _validate_quorum_roles(
+    roles: Mapping[object, object],
+) -> dict[str, list[tuple[str, str]]]:
+    """
+    Validate a quorum role policy, returning a normalized copy.
+
+    A role policy is a mapping of non-empty role names to non-empty lists of
+    `[issuer, identity]` pairs, where both members of each pair are
+    non-empty strings. There must be between 1 and `MAX_QUORUM_ROLES` roles.
+
+    Raises `ValueError` if the policy does not conform.
+    """
+    if not isinstance(roles, Mapping):
+        raise ValueError("roles must be a mapping of role names to identity lists")
+
+    if not 1 <= len(roles) <= MAX_QUORUM_ROLES:
+        raise ValueError(
+            f"roles must contain between 1 and {MAX_QUORUM_ROLES} roles "
+            f"(got {len(roles)})"
+        )
+
+    validated: dict[str, list[tuple[str, str]]] = {}
+    for name, candidates in roles.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("role names must be non-empty strings")
+
+        if (
+            isinstance(candidates, (str, bytes))
+            or not isinstance(candidates, Sequence)
+            or len(candidates) == 0
+        ):
+            raise ValueError(f"role {name!r} must have a non-empty list of identities")
+
+        parsed: list[tuple[str, str]] = []
+        for candidate in candidates:
+            if (
+                isinstance(candidate, (str, bytes))
+                or not isinstance(candidate, Sequence)
+                or len(candidate) != 2
+            ):
+                raise ValueError(
+                    f"role {name!r} contains an invalid identity: expected "
+                    "[issuer, identity]"
+                )
+
+            issuer, identity = candidate
+            if (
+                not isinstance(issuer, str)
+                or not issuer
+                or not isinstance(identity, str)
+                or not identity
+            ):
+                raise ValueError(
+                    f"role {name!r} contains an invalid identity: issuer and "
+                    "identity must be non-empty strings"
+                )
+
+            parsed.append((issuer, identity))
+
+        validated[name] = parsed
+
+    return validated
+
+
+def _assign_quorum_roles(
+    roles: Mapping[str, Sequence[tuple[str, str]]],
+    signers: Sequence[tuple[str, str]],
+) -> dict[str, tuple[str, str]] | None:
+    """
+    Assign each role to exactly one matching signer, with each signer used at
+    most once.
+
+    Returns a mapping of role name to `(issuer, identity)` on success, or
+    `None` if no complete assignment exists.
+
+    A complete assignment exists if and only if the bipartite graph of roles
+    and signers admits a matching that saturates every role. The result is
+    therefore independent of the order of `roles` and `signers`.
+    """
+    role_names = list(roles)
+    signer_list = list(signers)
+
+    # Build the bipartite adjacency: each role can use any signer that
+    # appears in its candidate list.
+    adjacency: dict[str, list[int]] = {}
+    for role in role_names:
+        candidates = set(roles[role])
+        adjacency[role] = [
+            index for index, signer in enumerate(signer_list) if signer in candidates
+        ]
+
+    # `signer_to_role[i]` is the role currently assigned to signer `i`, or
+    # `None` if the signer is unassigned.
+    signer_to_role: list[str | None] = [None] * len(signer_list)
+
+    def _augment(role: str, visited: list[bool]) -> bool:
+        for index in adjacency[role]:
+            if visited[index]:
+                continue
+            visited[index] = True
+            incumbent = signer_to_role[index]
+            if incumbent is None or _augment(incumbent, visited):
+                signer_to_role[index] = role
+                return True
+        return False
+
+    for role in role_names:
+        if not _augment(role, [False] * len(signer_list)):
+            return None
+
+    return {
+        role: signer_list[index]
+        for index, role in enumerate(signer_to_role)
+        if role is not None
+    }
 
 
 class Verifier:
@@ -393,40 +518,24 @@ class Verifier:
                 "invalid signing cert: expired at time of Rekor entry"
             )
 
-    def verify_dsse(
-        self, bundle: Bundle, policy: VerificationPolicy
-    ) -> tuple[str, bytes]:
+    def _verify_dsse_contents(self, bundle: Bundle) -> tuple[str, bytes]:
         """
-        Verifies an bundle's DSSE envelope, returning the encapsulated payload
-        and its content type.
+        Performs steps (7) and (8) of DSSE verification for `bundle`.
 
-        This method is only for DSSE-enveloped payloads. To verify
-        an arbitrary input against a bundle, use the `verify_artifact`
-        method.
+        These steps verify the bundle's DSSE envelope against the signing
+        certificate's public key, and check the consistency of the
+        transparency log entry against the other bundle materials.
 
-        `bundle` is the Sigstore `Bundle` to both verify and verify against.
-
-        `policy` is the `VerificationPolicy` to verify against.
-
-        Returns a tuple of `(type, payload)`, where `type` is the payload's
-        type as encoded in the DSSE envelope and `payload` is the raw `bytes`
-        of the payload. No validation of either `type` or `payload` is
-        performed; users of this API **must** assert that `type` is known
-        to them before proceeding to handle `payload` in an application-dependent
-        manner.
+        Raises `VerificationError` on all failures.
         """
-
-        # (1) through (6) are performed by `_verify_common_signing_cert`.
-        self._verify_common_signing_cert(bundle, policy)
-
-        # (7): verify the bundle's signature and DSSE envelope against the
-        #      signing certificate's public key.
         envelope = bundle._dsse_envelope
         if envelope is None:
             raise VerificationError(
                 "cannot perform DSSE verification on a bundle without a DSSE envelope"
             )
 
+        # (7): verify the bundle's signature and DSSE envelope against the
+        #      signing certificate's public key.
         signing_key = bundle.signing_certificate.public_key()
         signing_key = cast(ec.EllipticCurvePublicKey, signing_key)
         dsse._verify(signing_key, envelope)
@@ -471,28 +580,17 @@ class Verifier:
 
         return (envelope._inner.payload_type, envelope._inner.payload)
 
-    def verify_artifact(
-        self,
-        input_: bytes | Hashed,
-        bundle: Bundle,
-        policy: VerificationPolicy,
-    ) -> None:
+    def _verify_artifact_contents(self, input_: bytes | Hashed, bundle: Bundle) -> None:
         """
-        Public API for verifying.
+        Performs steps (7) and (8) of artifact verification for `bundle`
+        against `input_`.
 
-        `input_` is the input to verify, either as a buffer of contents or as
-        a prehashed `Hashed` object.
+        These steps verify the bundle's signature against `input_` using the
+        signing certificate's public key, and check the consistency of the
+        transparency log entry against the other bundle materials.
 
-        `bundle` is the Sigstore `Bundle` to verify against.
-
-        `policy` is the `VerificationPolicy` to verify against.
-
-        On failure, this method raises `VerificationError`.
+        Raises `VerificationError` on all failures.
         """
-
-        # (1) through (6) are performed by `_verify_common_signing_cert`.
-        self._verify_common_signing_cert(bundle, policy)
-
         hashed_input = sha256_digest(input_)
 
         # (7): verify that the signature was signed by the public key in the signing certificate.
@@ -525,3 +623,197 @@ class Verifier:
             raise VerificationError(
                 "transparency log entry is inconsistent with other materials"
             )
+
+    def verify_dsse(
+        self, bundle: Bundle, policy: VerificationPolicy
+    ) -> tuple[str, bytes]:
+        """
+        Verifies an bundle's DSSE envelope, returning the encapsulated payload
+        and its content type.
+
+        This method is only for DSSE-enveloped payloads. To verify
+        an arbitrary input against a bundle, use the `verify_artifact`
+        method.
+
+        `bundle` is the Sigstore `Bundle` to both verify and verify against.
+
+        `policy` is the `VerificationPolicy` to verify against.
+
+        Returns a tuple of `(type, payload)`, where `type` is the payload's
+        type as encoded in the DSSE envelope and `payload` is the raw `bytes`
+        of the payload. No validation of either `type` or `payload` is
+        performed; users of this API **must** assert that `type` is known
+        to them before proceeding to handle `payload` in an application-dependent
+        manner.
+        """
+
+        # (1) through (6) are performed by `_verify_common_signing_cert`.
+        self._verify_common_signing_cert(bundle, policy)
+
+        # (7) and (8) are performed by `_verify_dsse_contents`.
+        return self._verify_dsse_contents(bundle)
+
+    def verify_artifact(
+        self,
+        input_: bytes | Hashed,
+        bundle: Bundle,
+        policy: VerificationPolicy,
+    ) -> None:
+        """
+        Public API for verifying.
+
+        `input_` is the input to verify, either as a buffer of contents or as
+        a prehashed `Hashed` object.
+
+        `bundle` is the Sigstore `Bundle` to verify against.
+
+        `policy` is the `VerificationPolicy` to verify against.
+
+        On failure, this method raises `VerificationError`.
+        """
+
+        # (1) through (6) are performed by `_verify_common_signing_cert`.
+        self._verify_common_signing_cert(bundle, policy)
+
+        # (7) and (8) are performed by `_verify_artifact_contents`.
+        self._verify_artifact_contents(input_, bundle)
+
+    def verify_quorum(
+        self,
+        input_: bytes | Hashed,
+        bundles: Sequence[Bundle],
+        roles: Mapping[str, Sequence[Sequence[str]]],
+    ) -> dict[str, tuple[str, str]]:
+        """
+        Verify a quorum of signatures over a single input.
+
+        `input_` is the input to verify, either as a buffer of contents or as
+        a prehashed `Hashed` object, exactly as accepted by `verify_artifact`.
+
+        `bundles` is a sequence of Sigstore `Bundle`s. Both artifact
+        (hashedrekord) and DSSE bundles are accepted, and may be mixed freely.
+
+        `roles` is a mapping of role names to candidate identities. Each
+        candidate identity is an `[issuer, identity]` pair, where both members
+        are non-empty strings. Each role must be assigned to exactly one
+        identity drawn from its candidate list, and each identity (as
+        distinguished by its `(issuer, SAN)` pair) may fill at most one role.
+
+        Every bundle is verified using the same rules as `verify_artifact`/
+        `verify_dsse`, including binding to `input_`: for artifact bundles the
+        input's digest is checked directly, while for DSSE bundles the in-toto
+        statement's SHA-256 subject must match the input. Bundles that fail
+        verification are ignored and do not contribute a signer; the same
+        `(issuer, SAN)` identity appearing across multiple bundles (e.g. due
+        to certificate rotation) only counts once.
+
+        Verification succeeds if a complete assignment of roles to verified
+        signers exists; neither the order of `bundles` nor of `roles` affects
+        the outcome. On success, a mapping of role name to `(issuer, identity)`
+        is returned. If no complete assignment exists, `VerificationError` is
+        raised.
+
+        `ValueError` is raised if `roles` does not conform to the policy
+        format described above.
+        """
+        validated_roles = _validate_quorum_roles(cast(Mapping[object, object], roles))
+
+        hashed_input = sha256_digest(input_)
+
+        # Verify each bundle independently, collecting the distinct
+        # `(issuer, SAN)` identities of the signers whose bundles verify
+        # against `input_`. Bundles that fail verification don't participate.
+        signers: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for bundle in bundles:
+            try:
+                self._verify_bundle_against_input(hashed_input, bundle)
+            except (Error, ValueError) as exc:
+                # Bundles that fail verification (including malformed log
+                # entry bodies) don't participate in the quorum.
+                _logger.debug(
+                    f"quorum: ignoring bundle that failed verification: {exc}"
+                )
+                continue
+
+            identity = _certificate_single_identity(bundle.signing_certificate)
+            if identity is None:
+                _logger.debug(
+                    "quorum: ignoring bundle whose certificate has no unambiguous "
+                    "signing identity"
+                )
+                continue
+
+            # NOTE: `identity` is `(issuer, SAN)`, so re-issuance or
+            # re-submission of the same signer does not increase the count.
+            if identity not in seen:
+                seen.add(identity)
+                signers.append(identity)
+
+        assignment = _assign_quorum_roles(validated_roles, signers)
+        if assignment is None:
+            raise VerificationError(
+                "quorum not met: no complete assignment of roles to verified signers"
+            )
+
+        return assignment
+
+    def _verify_artifact_or_dsse(
+        self,
+        input_: bytes | Hashed,
+        bundle: Bundle,
+        policy: VerificationPolicy,
+    ) -> dsse.Statement | None:
+        """
+        Verify `bundle` against `input_`, dispatching on the bundle's inner
+        type.
+
+        For artifact (hashedrekord) bundles, the input's digest is bound to the
+        signature and log entry. For DSSE bundles, the encapsulated in-toto
+        statement is verified and must contain a subject whose SHA-256 digest
+        matches `input_`.
+
+        Returns the verified in-toto `Statement` for DSSE bundles, or `None`
+        for artifact bundles. Raises `VerificationError` on failure.
+
+        This is the single binding path used by `verify identity`,
+        `verify github`, and `verify_quorum`.
+        """
+        hashed_input = sha256_digest(input_)
+
+        if bundle._dsse_envelope is not None:
+            type_, payload = self.verify_dsse(bundle=bundle, policy=policy)
+            if type_ != dsse.Envelope._TYPE:
+                raise VerificationError(f"expected JSON payload for DSSE, got {type_}")
+
+            statement = dsse.Statement(payload)
+            if not statement._matches_digest(hashed_input):
+                raise VerificationError(
+                    "in-toto statement has no subject for digest "
+                    f"{hashed_input.digest.hex()}"
+                )
+            return statement
+        else:
+            self.verify_artifact(
+                input_=hashed_input,
+                bundle=bundle,
+                policy=policy,
+            )
+            return None
+
+    def _verify_bundle_against_input(
+        self, hashed_input: Hashed, bundle: Bundle
+    ) -> None:
+        """
+        Verify `bundle` against `hashed_input` for quorum purposes.
+
+        Per-certificate identity is checked separately by the quorum
+        machinery, so this only enforces that the certificate carries a single,
+        unambiguous identity. Binding to the input uses the same path as
+        `verify identity` and `verify github`.
+        """
+        self._verify_artifact_or_dsse(
+            input_=hashed_input,
+            bundle=bundle,
+            policy=_SingleIdentityPolicy(),
+        )

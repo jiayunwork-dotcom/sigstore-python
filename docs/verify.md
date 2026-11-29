@@ -61,6 +61,60 @@ $ sigstore verify github sigstore-0.10.0-py3-none-any.whl \
     --ref refs/tags/v0.10.0
 ```
 
+## Verifying a quorum of signatures
+
+`sigstore verify quorum` verifies that a set of *distinct* signers jointly
+attest to a single artifact, one signer per named role. This is useful when,
+for example, an artifact must be signed both by a build identity and by a
+separate review identity, with different groups eligible for each.
+
+The roles policy is a JSON object mapping each role name to a non-empty list of
+candidate identities. Each candidate is an `[issuer, identity]` pair, where the
+issuer is the certificate's OIDC issuer and the identity is a certificate SAN
+(email, URI, or Sigstore "other name"), exactly as used by `sigstore verify
+identity`:
+
+```json
+{
+  "build": [
+    ["https://token.actions.githubusercontent.com", "https://github.com/example/project/.github/workflows/build.yml@refs/heads/main"]
+  ],
+  "review": [
+    ["https://accounts.google.com", "reviewer@example.com"],
+    ["https://github.com/login/oauth", "another-reviewer@example.com"]
+  ]
+}
+```
+
+Every role must be assigned to exactly one verified signer, and each signer may
+fill at most one role. Signers are distinguished by their `(issuer, SAN)` pair,
+so the same identity (even with a rotated certificate) cannot occupy two roles.
+Both artifact bundles and DSSE attestation bundles are accepted and may be
+mixed. A complete assignment is required; the order of roles and bundles does
+not matter.
+
+```console
+$ sigstore verify quorum foo.txt \
+    --roles roles.json \
+    --bundle foo.txt.build.sigstore.json \
+    --bundle foo.txt.review.sigstore.json
+```
+
+`--bundle` may be repeated to supply any number of bundles. On success the
+role-to-identity assignment is written to stdout as JSON and the command exits
+with status `0`:
+
+```json
+{
+  "build": ["https://token.actions.githubusercontent.com", "https://github.com/example/project/.github/workflows/build.yml@refs/heads/main"],
+  "review": ["https://accounts.google.com", "reviewer@example.com"]
+}
+```
+
+If the roles cannot all be filled, the command exits with status `1`. Invalid
+arguments, an invalid roles policy, or a file that cannot be read cause an exit
+status of `2`. Bundles that are malformed or fail verification are skipped.
+
 ## Verifying against a bundle
 
 By default, `sigstore verify identity` will attempt to find a `<filename>.sigstore.json`

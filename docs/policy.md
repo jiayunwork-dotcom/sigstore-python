@@ -138,6 +138,41 @@ Finally, a last consistency check is performed to verify that the constructed
 payload is indeed the one that has been signed. This step is ussed to prevent
 variants of [CVE-2022-36056]. 
 
+### Quorum Verification
+
+In addition to verifying a single signature, `sigstore-python` can verify that
+a set of distinct signers jointly attest to a single artifact. This is exposed
+as `Verifier.verify_quorum` and the `sigstore verify quorum` CLI subcommand.
+
+A quorum policy assigns one identity to each of one or more named roles, for
+example a `build` role and a `review` role. Every role must be filled by exactly
+one verified signer drawn from that role's candidate list, and no signer may
+fill more than one role. Verification succeeds if any such complete assignment
+exists, regardless of the order of the roles or the supplied bundles.
+
+Each candidate identity is an `[issuer, identity]` pair, interpreted in exactly
+the same way as the [`Identity`][sigstore.verify.policy.Identity] policy: the
+issuer is the certificate's OIDC issuer, and the identity is a certificate SAN
+value (email, URI, or Sigstore "other name"). For quorum verification, a
+certificate must carry a readable, non-empty OIDC issuer and exactly one
+distinct, non-empty SAN value; certificates that do not are ignored.
+
+Signers are distinguished by their `(issuer, SAN)` pair. Re-issuance of a
+certificate or resubmission of the same signature therefore does not add an
+additional signer.
+
+Every bundle is verified using the same certificate-chain, timestamp,
+transparency-log, signature, and artifact-binding checks as ordinary
+verification. Artifact (hashedrekord) bundles are bound to the artifact's
+digest directly, while DSSE bundles are bound through the SHA-256 subject of
+their in-toto statement; the two kinds may be mixed. Bundles that fail any of
+these checks are ignored and do not contribute a signer.
+
+`verify_quorum` returns a mapping of role name to the assigned
+`(issuer, identity)` on success, and raises `VerificationError` if no complete
+assignment exists. A malformed role policy raises `ValueError`.
+
+
 [Sigstore: Client Spec]: https://docs.google.com/document/d/1kbhK2qyPPk8SLavHzYSDM8-Ueul9_oxIMVFuWMWKz0E/edit?usp=sharing
 [ECDSA]: https://en.wikipedia.org/wiki/Elliptic_Curve_Digital_Signature_Algorithm
 [rekor]: https://github.com/sigstore/rekor

@@ -41,6 +41,24 @@ result = verifier.verify(
 )
 print(result)
 ```
+
+Quorum verification (distinct signers, one per named role) is available via
+`Verifier.verify_quorum`:
+
+```python
+from sigstore.verify import Verifier
+
+verifier = Verifier.production()
+assignment = verifier.verify_quorum(
+    input_,
+    [build_bundle, review_bundle],
+    {
+        "build": [["https://token.actions.githubusercontent.com", "build@example.com"]],
+        "review": [["https://accounts.google.com", "reviewer@example.com"]],
+    },
+)
+print(assignment)  # {"build": (issuer, identity), "review": (issuer, identity)}
+```
 """
 
 from sigstore.verify import policy, verifier

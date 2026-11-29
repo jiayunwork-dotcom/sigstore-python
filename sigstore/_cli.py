@@ -62,6 +62,7 @@ from sigstore.verify import (
     Verifier,
     policy,
 )
+from sigstore.verify.verifier import _validate_quorum_roles
 
 _console = Console(file=sys.stderr)
 logging.basicConfig(
@@ -525,6 +526,38 @@ def _parser() -> argparse.ArgumentParser:
         help="The `git` ref that the workflow was invoked with",
     )
 
+    # `sigstore verify quorum`
+    verify_quorum = verify_subcommand.add_parser(
+        "quorum",
+        help="verify a quorum of signatures, one per named role",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        parents=[parent_parser],
+    )
+    quorum_options = verify_quorum.add_argument_group("Verification options")
+    _add_shared_verification_options(quorum_options)
+    quorum_options.add_argument(
+        "file",
+        metavar="FILE",
+        type=Path,
+        help="The file to verify",
+    )
+    quorum_options.add_argument(
+        "--roles",
+        metavar="ROLES",
+        type=Path,
+        required=True,
+        help="Path to a JSON role policy (role name -> list of [issuer, identity])",
+    )
+    quorum_options.add_argument(
+        "--bundle",
+        metavar="BUNDLE",
+        type=Path,
+        action="append",
+        dest="bundles",
+        default=[],
+        help="The Sigstore bundle to verify with; may be repeated",
+    )
+
     # `sigstore get-identity-token`
     get_identity_token = subcommands.add_parser(
         "get-identity-token",
@@ -613,6 +646,8 @@ def main(args: list[str] | None = None) -> None:
                 _verify_identity(args)
             elif args.verify_subcommand == "github":
                 _verify_github(args)
+            elif args.verify_subcommand == "quorum":
+                _verify_quorum(args)
         elif args.subcommand == "get-identity-token":
             identity = _get_identity(args)
             if identity:
@@ -1083,6 +1118,96 @@ def _verify_identity(args: argparse.Namespace) -> None:
             exc.log_and_exit(_logger, args.verbose >= 1)
 
 
+def _verify_quorum(args: argparse.Namespace) -> None:
+    """
+    Handle `sigstore verify quorum`.
+
+    Exit codes:
+    * 0: a complete role assignment was found (written as JSON to stdout);
+    * 1: verification succeeded for some bundles but no complete assignment
+         exists;
+    * 2: invalid arguments, an invalid role policy, or an unreadable file.
+
+    Bundles that are malformed or fail verification are skipped.
+    """
+
+    # Load and validate the role policy. Malformed JSON or an invalid policy
+    # is an argument error (exit 2).
+    roles_path = args.roles
+    try:
+        roles = json.loads(roles_path.read_text())
+    except OSError as exc:
+        _invalid_arguments(args, f"Unable to read roles file {roles_path}: {exc}")
+    except json.JSONDecodeError as exc:
+        _invalid_arguments(args, f"Unable to parse roles file {roles_path}: {exc}")
+
+    try:
+        validated_roles = _validate_quorum_roles(roles)
+    except ValueError as exc:
+        _invalid_arguments(args, f"Invalid role policy {roles_path}: {exc}")
+
+    # The input must be a readable file.
+    input_path = args.file
+    if not input_path.is_file():
+        _invalid_arguments(args, f"Input must be a file: {input_path}")
+    try:
+        input_ = input_path.read_bytes()
+    except OSError as exc:
+        _invalid_arguments(args, f"Unable to read input file {input_path}: {exc}")
+
+    # Load every supplied bundle, skipping any that are malformed. An
+    # unreadable bundle file is an argument error (exit 2).
+    bundles: list[Bundle] = []
+    for bundle_path in args.bundles:
+        if not bundle_path.is_file():
+            _invalid_arguments(args, f"Bundle must be a file: {bundle_path}")
+        try:
+            bundle_bytes = bundle_path.read_bytes()
+        except OSError as exc:
+            _invalid_arguments(args, f"Unable to read bundle file {bundle_path}: {exc}")
+
+        try:
+            bundles.append(Bundle.from_json(bundle_bytes))
+        except (Error, ValueError) as exc:
+            _logger.warning(f"Skipping malformed bundle {bundle_path}: {exc}")
+
+    # Select the verifier to use.
+    if args.staging:
+        _logger.debug("verify quorum: staging instances requested")
+        verifier = Verifier.staging(offline=args.offline)
+    elif args.trust_config:
+        try:
+            trust_config_text = args.trust_config.read_text()
+        except OSError as exc:
+            _invalid_arguments(
+                args, f"Unable to read trust config {args.trust_config}: {exc}"
+            )
+        trust_config = ClientTrustConfig.from_json(trust_config_text)
+        verifier = Verifier._from_trust_config(trust_config)
+    else:
+        verifier = Verifier.production(offline=args.offline)
+
+    try:
+        assignment = verifier.verify_quorum(
+            input_=input_,
+            bundles=bundles,
+            roles=validated_roles,
+        )
+    except VerificationError as exc:
+        _logger.error(f"FAIL: {input_path}")
+        exc.log_and_exit(_logger, args.verbose >= 1)
+
+    print(
+        json.dumps(
+            {
+                role: [issuer, identity]
+                for role, (issuer, identity) in assignment.items()
+            },
+            indent=2,
+        )
+    )
+
+
 def _verify_github(args: argparse.Namespace) -> None:
     inner_policies: list[policy.VerificationPolicy] = []
 
@@ -1141,32 +1266,15 @@ def _verify_common(
     Common verification handling.
 
     This dispatches to either artifact or DSSE verification, depending on
-    `bundle`'s inner type.
+    `bundle`'s inner type. Binding to `hashed` is performed by the verifier's
+    shared path, so that `verify identity`, `verify github`, and
+    `verify quorum` all use the same checks.
     If verifying a DSSE envelope, return the wrapped in-toto statement if
     verification succeeds
     """
-
-    # If the bundle specifies a DSSE envelope, perform DSSE verification
-    # and assert that the inner payload is an in-toto statement bound
-    # to a subject matching the input's digest.
-    if bundle._dsse_envelope:
-        type_, payload = verifier.verify_dsse(bundle=bundle, policy=policy_)
-        if type_ != dsse.Envelope._TYPE:
-            raise VerificationError(f"expected JSON payload for DSSE, got {type_}")
-
-        stmt = dsse.Statement(payload)
-        if not stmt._matches_digest(hashed):
-            raise VerificationError(
-                f"in-toto statement has no subject for digest {hashed.digest.hex()}"
-            )
-        return stmt
-    else:
-        verifier.verify_artifact(
-            input_=hashed,
-            bundle=bundle,
-            policy=policy_,
-        )
-        return None
+    return verifier._verify_artifact_or_dsse(
+        input_=hashed, bundle=bundle, policy=policy_
+    )
 
 
 def _get_identity(args: argparse.Namespace) -> Optional[IdentityToken]:

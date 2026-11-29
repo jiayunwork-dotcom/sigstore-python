@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Protocol
+from typing import Protocol, cast
 
 from cryptography.x509 import (
     Certificate,
@@ -33,6 +33,7 @@ from cryptography.x509 import (
     UniformResourceIdentifier,
 )
 from pyasn1.codec.der.decoder import decode as der_decode
+from pyasn1.error import PyAsn1Error
 from pyasn1.type.char import UTF8String
 
 from sigstore.errors import VerificationError
@@ -332,6 +333,114 @@ class OIDCSourceRepositoryVisibility(_SingleX509ExtPolicyV2):
     oid = _OIDC_SOURCE_REPOSITORY_VISIBILITY_OID
 
 
+def _decode_other_name(value: bytes) -> str | None:
+    """
+    Decode a Sigstore "other name" SAN value into its readable string form.
+
+    Fulcio stores these values as DER-encoded `UTF8String`s, but some
+    certificates carry the raw UTF-8 bytes instead. Both are accepted; an
+    undecodable value yields `None`.
+    """
+    try:
+        decoded = der_decode(value, UTF8String)[0]
+        return cast(str, decoded.decode())
+    except (PyAsn1Error, UnicodeDecodeError, TypeError, ValueError):
+        # Some certificates carry the raw UTF-8 bytes rather than a
+        # DER-encoded string; accept those too.
+        try:
+            return value.decode()
+        except (AttributeError, UnicodeDecodeError):
+            return None
+
+
+def _certificate_sans(cert: Certificate) -> set[str]:
+    """
+    Returns the set of "identity" SAN values recognized by this module.
+
+    Only the SAN types supported by `Identity` are considered: RFC 822 email
+    addresses, URIs and Sigstore-specific "other names".
+    """
+    san_ext = cert.extensions.get_extension_for_class(SubjectAlternativeName).value
+
+    sans: set[str] = set()
+    sans.update(san_ext.get_values_for_type(RFC822Name))
+    sans.update(san_ext.get_values_for_type(UniformResourceIdentifier))
+    for other_name in san_ext.get_values_for_type(OtherName):
+        if other_name.type_id != _OTHERNAME_OID:
+            continue
+
+        decoded = _decode_other_name(other_name.value)
+        if decoded is not None:
+            sans.add(decoded)
+
+    return sans
+
+
+def _certificate_oidc_issuer(cert: Certificate) -> str | None:
+    """
+    Returns the certificate's OIDC issuer, or `None` if it is absent or
+    not a readable, non-empty string.
+
+    This uses the same OIDC issuer extension (and therefore the same
+    interpretation) as the `OIDCIssuer` policy.
+    """
+    try:
+        ext = cert.extensions.get_extension_for_oid(_OIDC_ISSUER_OID).value
+    except ExtensionNotFound:
+        return None
+
+    try:
+        # NOTE(ww): mypy is confused by the `Extension[ExtensionType]` returned
+        # by `get_extension_for_oid` above.
+        value = ext.value.decode()  # type: ignore[attr-defined]
+    except (AttributeError, UnicodeDecodeError):
+        return None
+
+    return value or None
+
+
+def _certificate_single_identity(cert: Certificate) -> tuple[str, str] | None:
+    """
+    Returns a `(issuer, identity)` pair for `cert`, or `None` if the
+    certificate does not carry exactly one usable identity.
+
+    A usable identity requires a readable, non-empty OIDC issuer and exactly
+    one distinct, non-empty SAN value of a type recognized by `Identity`.
+    """
+    issuer = _certificate_oidc_issuer(cert)
+    if issuer is None:
+        return None
+
+    try:
+        sans = {san for san in _certificate_sans(cert) if san}
+    except ExtensionNotFound:
+        return None
+
+    if len(sans) != 1:
+        return None
+
+    return (issuer, next(iter(sans)))
+
+
+class _SingleIdentityPolicy:
+    """
+    A policy that requires a certificate to carry a single, unambiguous
+    signing identity.
+
+    This uses the same SAN types and OIDC issuer extension as `Identity`.
+    """
+
+    def verify(self, cert: Certificate) -> None:
+        """
+        Verify `cert` against the policy.
+        """
+        if _certificate_single_identity(cert) is None:
+            raise VerificationError(
+                "certificate must contain a readable, non-empty OIDC issuer and "
+                "exactly one distinct, non-empty SAN value"
+            )
+
+
 class VerificationPolicy(Protocol):
     """
     A protocol type describing the interface that all verification policies
@@ -461,17 +570,10 @@ class Identity:
         if self._issuer:
             self._issuer.verify(cert)
 
-        # Build a set of all valid identities.
-        san_ext = cert.extensions.get_extension_for_class(SubjectAlternativeName).value
-        all_sans = set(san_ext.get_values_for_type(RFC822Name))
-        all_sans.update(san_ext.get_values_for_type(UniformResourceIdentifier))
-        all_sans.update(
-            [
-                on.value.decode()
-                for on in san_ext.get_values_for_type(OtherName)
-                if on.type_id == _OTHERNAME_OID
-            ]
-        )
+        # Build a set of all valid identities, using the same SAN extraction
+        # that the quorum API uses so that all verification paths agree on
+        # which values count as a certificate's identity.
+        all_sans = _certificate_sans(cert)
 
         verified = self._identity in all_sans
         if not verified:
