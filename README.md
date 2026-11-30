@@ -78,7 +78,7 @@ positional arguments:
                        Connect token
     plumbing           developer-only plumbing operations
 
-optional arguments:
+options:
   -h, --help           show this help message and exit
   -v, --verbose        run with additional debug logging; supply multiple
                        times to increase verbosity (default: 0)
@@ -105,7 +105,7 @@ usage: sigstore sign [-h] [-v] [--identity-token TOKEN] [--oidc-client-id ID]
 positional arguments:
   FILE                  The file to sign
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   -v, --verbose         run with additional debug logging; supply multiple
                         times to increase verbosity (default: 0)
@@ -162,7 +162,7 @@ usage: sigstore attest [-h] [-v] --predicate FILE --predicate-type TYPE
 positional arguments:
   FILE                  The file to sign
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   -v, --verbose         run with additional debug logging; supply multiple
                         times to increase verbosity (default: 0)
@@ -207,11 +207,11 @@ Output options:
 ```
 usage: sigstore verify identity [-h] [-v] [--certificate FILE]
                                 [--signature FILE] [--bundle FILE] [--offline]
-                                --cert-identity IDENTITY --cert-oidc-issuer
-                                URL
+                                [--trust-epochs FILE] --cert-identity IDENTITY
+                                --cert-oidc-issuer URL
                                 FILE_OR_DIGEST [FILE_OR_DIGEST ...]
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   -v, --verbose         run with additional debug logging; supply multiple
                         times to increase verbosity (default: 0)
@@ -230,6 +230,10 @@ Verification inputs:
 Verification options:
   --offline             Perform offline verification; requires a Sigstore
                         bundle (default: False)
+  --trust-epochs FILE   Verify against a trust epochs configuration (JSON);
+                        requires complete bundles and cannot be used with
+                        --staging, --trust-config, --certificate, or
+                        --signature (default: None)
   --cert-identity IDENTITY
                         The identity to check for in the certificate's Subject
                         Alternative Name (default: None)
@@ -245,12 +249,12 @@ Verification options:
 ```
 usage: sigstore verify github [-h] [-v] [--certificate FILE]
                               [--signature FILE] [--bundle FILE] [--offline]
-                              [--cert-identity IDENTITY] [--trigger EVENT]
-                              [--sha SHA] [--name NAME] [--repository REPO]
-                              [--ref REF]
+                              [--trust-epochs FILE] [--cert-identity IDENTITY]
+                              [--trigger EVENT] [--sha SHA] [--name NAME]
+                              [--repository REPO] [--ref REF]
                               FILE_OR_DIGEST [FILE_OR_DIGEST ...]
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   -v, --verbose         run with additional debug logging; supply multiple
                         times to increase verbosity (default: 0)
@@ -269,6 +273,10 @@ Verification inputs:
 Verification options:
   --offline             Perform offline verification; requires a Sigstore
                         bundle (default: False)
+  --trust-epochs FILE   Verify against a trust epochs configuration (JSON);
+                        requires complete bundles and cannot be used with
+                        --staging, --trust-config, --certificate, or
+                        --signature (default: None)
   --cert-identity IDENTITY
                         The identity to check for in the certificate's Subject
                         Alternative Name (default: None)

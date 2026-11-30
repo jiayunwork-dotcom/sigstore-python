@@ -115,6 +115,62 @@ If the roles cannot all be filled, the command exits with status `1`. Invalid
 arguments, an invalid roles policy, or a file that cannot be read cause an exit
 status of `2`. Bundles that are malformed or fail verification are skipped.
 
+## Verifying with trust epochs
+
+Sigstore's root of trust rotates over time, and verifying an older artifact
+may require the trusted root that was in effect when it was signed. The
+`--trust-epochs FILE` option (available on `sigstore verify identity`,
+`sigstore verify github`, and `sigstore verify quorum`) verifies against an
+explicit sequence of *trust epochs* instead of the current production (or
+staging) trust root.
+
+The file contains a JSON list of epoch objects, each with exactly three
+members:
+
+* `start` and `end`: the epoch's half-open time interval, as UTC Unix
+  timestamps in whole seconds (`start` inclusive, `end` exclusive);
+* `root`: a Sigstore `TrustedRoot` JSON object that is authoritative for
+  the interval.
+
+Intervals may be unordered and may contain gaps, but must not overlap or be
+empty:
+
+```json
+[
+  {
+    "start": 1682467200,
+    "end": 1719792000,
+    "root": { "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1", "...": "..." }
+  },
+  {
+    "start": 1719792000,
+    "end": 1751328000,
+    "root": { "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1", "...": "..." }
+  }
+]
+```
+
+A bundle verifies only when exactly one epoch accepts it: the bundle's
+certificate chain, SCT, Rekor entry, and signed timestamps must all verify
+against that epoch's root, and every trusted time established under that
+root (verified TSA timestamps, plus the Rekor integrated time when it is
+bound by a verified inclusion promise) must fall within the epoch's
+interval. A quorum may be satisfied by bundles accepted by different epochs
+within the same configuration.
+
+```console
+$ sigstore verify identity foo.txt \
+    --bundle foo.txt.sigstore.json \
+    --cert-identity 'hamilcar@example.com' \
+    --cert-oidc-issuer 'https://github.com/login/oauth' \
+    --trust-epochs epochs.json
+```
+
+`--trust-epochs` only accepts complete bundles: it cannot be combined with
+`--staging`, `--trust-config`, `--certificate`, or `--signature`, and doing
+so (or supplying an unreadable or invalid file) causes an exit status of
+`2`. Verification failures cause an exit status of `1`.
+
 ## Verifying against a bundle
 
 By default, `sigstore verify identity` will attempt to find a `<filename>.sigstore.json`

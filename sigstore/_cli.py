@@ -198,6 +198,16 @@ def _add_shared_verification_options(group: argparse._ArgumentGroup) -> None:
         default=_boolify_env("SIGSTORE_OFFLINE"),
         help="Perform offline verification; requires a Sigstore bundle",
     )
+    group.add_argument(
+        "--trust-epochs",
+        metavar="FILE",
+        type=Path,
+        help=(
+            "Verify against a trust epochs configuration (JSON); requires "
+            "complete bundles and cannot be used with --staging, "
+            "--trust-config, --certificate, or --signature"
+        ),
+    )
 
 
 def _add_shared_oidc_options(
@@ -901,6 +911,53 @@ def _sign(args: argparse.Namespace) -> None:
     _sign_common(args, output_map=output_map, predicate=None)
 
 
+def _trust_epochs_verifier(args: argparse.Namespace) -> Verifier | None:
+    """
+    Build a `Verifier` from the `--trust-epochs` option, if supplied.
+
+    Returns `None` if `--trust-epochs` was not supplied. Unreadable files,
+    invalid configurations, and incompatible option combinations are
+    argument errors (exit status 2).
+    """
+    trust_epochs_path = getattr(args, "trust_epochs", None)
+    if trust_epochs_path is None:
+        return None
+
+    if args.staging or args.trust_config:
+        _invalid_arguments(
+            args, "--trust-epochs cannot be used with --staging or --trust-config"
+        )
+
+    # Trust epoch verification accepts complete bundles only: detached
+    # certificate/signature materials require online Rekor lookups, which
+    # a trust epochs configuration does not describe.
+    if getattr(args, "certificate", None) or getattr(args, "signature", None):
+        _invalid_arguments(
+            args,
+            "--trust-epochs cannot be used with --certificate or --signature; "
+            "only complete bundles are accepted",
+        )
+
+    try:
+        trust_epochs_raw = trust_epochs_path.read_text()
+    except OSError as exc:
+        _invalid_arguments(
+            args, f"Unable to read trust epochs file {trust_epochs_path}: {exc}"
+        )
+
+    try:
+        epochs = json.loads(trust_epochs_raw)
+    except json.JSONDecodeError as exc:
+        _invalid_arguments(
+            args, f"Unable to parse trust epochs file {trust_epochs_path}: {exc}"
+        )
+
+    try:
+        return Verifier.from_trust_epochs(epochs)
+    except ValueError as exc:
+        _invalid_arguments(args, f"Invalid trust epochs in {trust_epochs_path}: {exc}")
+
+
 def _collect_verification_state(
     args: argparse.Namespace,
 ) -> tuple[Verifier, list[tuple[Path | Hashed, Hashed, Bundle]]]:
@@ -1046,7 +1103,10 @@ def _collect_verification_state(
                 f"Missing verification materials for {(hashed)}: {', '.join(missing)}",
             )
 
-    if args.staging:
+    epoch_verifier = _trust_epochs_verifier(args)
+    if epoch_verifier is not None:
+        verifier = epoch_verifier
+    elif args.staging:
         _logger.debug("verify: staging instances requested")
         verifier = Verifier.staging(offline=args.offline)
     elif args.trust_config:
@@ -1172,7 +1232,10 @@ def _verify_quorum(args: argparse.Namespace) -> None:
             _logger.warning(f"Skipping malformed bundle {bundle_path}: {exc}")
 
     # Select the verifier to use.
-    if args.staging:
+    epoch_verifier = _trust_epochs_verifier(args)
+    if epoch_verifier is not None:
+        verifier = epoch_verifier
+    elif args.staging:
         _logger.debug("verify quorum: staging instances requested")
         verifier = Verifier.staging(offline=args.offline)
     elif args.trust_config:

@@ -59,6 +59,32 @@ assignment = verifier.verify_quorum(
 )
 print(assignment)  # {"build": (issuer, identity), "review": (issuer, identity)}
 ```
+
+Verification against a rotating root of trust is available via
+`Verifier.from_trust_epochs`, which takes a list of trust epochs (a
+half-open time interval plus the Sigstore `TrustedRoot` JSON object that is
+authoritative for it):
+
+```python
+from sigstore.verify import Verifier
+
+verifier = Verifier.from_trust_epochs(
+    [
+        {"start": 1682467200, "end": 1719792000, "root": old_trusted_root},
+        {"start": 1719792000, "end": 1751328000, "root": current_trusted_root},
+    ]
+)
+verifier.verify_artifact(input_, bundle, policy)
+
+# The epochs can later be swapped atomically; calls already in flight keep
+# using the configuration they started with.
+verifier.replace_trust_epochs(new_epochs)
+```
+
+A bundle verifies only when exactly one epoch accepts it: every trusted
+time established under that epoch's root (verified TSA timestamps, and the
+Rekor integrated time when bound by a verified inclusion promise) must fall
+within the epoch's interval.
 """
 
 from sigstore.verify import policy, verifier

@@ -19,15 +19,17 @@ Verification API machinery.
 from __future__ import annotations
 
 import base64
+import copy
 import logging
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import cast
+from typing import Any, cast
 
 import rekor_types
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509 import ExtendedKeyUsage, KeyUsage
+from cryptography.x509 import Certificate, ExtendedKeyUsage, KeyUsage
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from OpenSSL.crypto import (
     X509,
@@ -39,6 +41,9 @@ from OpenSSL.crypto import (
 from pydantic import ValidationError
 from rfc3161_client import TimeStampResponse, VerifierBuilder
 from rfc3161_client import VerificationError as Rfc3161VerificationError
+from sigstore_protobuf_specs.dev.sigstore.trustroot.v1 import (
+    TrustedRoot as _TrustedRoot,
+)
 
 from sigstore import dsse
 from sigstore._internal.rekor import _hashedrekord_from_parts
@@ -49,7 +54,7 @@ from sigstore._internal.sct import (
 from sigstore._internal.timestamp import TimestampSource, TimestampVerificationResult
 from sigstore._internal.trust import ClientTrustConfig, KeyringPurpose, TrustedRoot
 from sigstore._utils import base64_encode_pem_cert, sha256_digest
-from sigstore.errors import Error, VerificationError
+from sigstore.errors import Error, MetadataError, VerificationError
 from sigstore.hashes import Hashed
 from sigstore.models import Bundle
 from sigstore.verify.policy import (
@@ -70,6 +75,10 @@ VERIFY_TIMESTAMP_THRESHOLD: int = 1
 
 # The maximum number of roles that may participate in a quorum verification.
 MAX_QUORUM_ROLES: int = 12
+
+# Sentinel for `_TrustEpochOverride`: no quorum-scoped configuration snapshot
+# is active on the current thread.
+_NO_EPOCH_OVERRIDE: Any = object()
 
 
 def _validate_quorum_roles(
@@ -189,6 +198,141 @@ def _assign_quorum_roles(
     }
 
 
+class _TrustEpoch:
+    """
+    A single trust epoch: a half-open interval of time (`start` inclusive,
+    `end` exclusive, both as UTC Unix timestamps in whole seconds) together
+    with the Sigstore trusted root that is authoritative for it.
+    """
+
+    def __init__(self, *, start: int, end: int, trusted_root: TrustedRoot) -> None:
+        """
+        Create a new `_TrustEpoch`.
+
+        @api private
+        """
+        self.start = start
+        self.end = end
+        self.trusted_root = trusted_root
+        self._start_time = datetime.fromtimestamp(start, tz=timezone.utc)
+        self._end_time = datetime.fromtimestamp(end, tz=timezone.utc)
+
+        # An epoch whose root yields no Fulcio certificates can never
+        # verify a bundle; that is a verification-time outcome, not a
+        # configuration error.
+        try:
+            fulcio_certs = trusted_root.get_fulcio_certs()
+        except MetadataError:
+            fulcio_certs = []
+        self._fulcio_certificate_chain: list[X509] = [
+            X509.from_cryptography(cert) for cert in fulcio_certs
+        ]
+
+    def _contains(self, time: datetime) -> bool:
+        """
+        Return `True` if `time` falls within this epoch's interval.
+        """
+        return self._start_time <= time < self._end_time
+
+    def __str__(self) -> str:
+        return f"[{self.start}, {self.end})"
+
+
+def _validate_trust_epochs(
+    epochs: Sequence[Mapping[str, Any]],
+) -> tuple[_TrustEpoch, ...]:
+    """
+    Validate a trust epoch configuration, returning an immutable copy.
+
+    A trust epoch configuration is a non-empty list of objects, each with
+    exactly three members:
+
+    * `start` and `end`: the epoch's half-open time interval, as UTC Unix
+      timestamps in whole seconds (`start` inclusive, `end` exclusive);
+    * `root`: a Sigstore `TrustedRoot` JSON object.
+
+    Intervals may be unordered and may contain gaps, but must not overlap
+    or be empty. Booleans are not valid time endpoints.
+
+    The returned configuration shares no mutable state with `epochs`:
+    subsequent caller-side mutations of the list or its nested objects do
+    not affect it.
+
+    Raises `ValueError` if the configuration does not conform.
+    """
+    # NOTE: `epochs` is checked defensively, as runtime callers (such as
+    # the CLI's JSON parser) may not honor the annotated type.
+    candidate: object = epochs
+    if (
+        isinstance(candidate, (str, bytes))
+        or not isinstance(candidate, Sequence)
+        or len(candidate) == 0
+    ):
+        raise ValueError("trust epochs must be a non-empty list")
+
+    parsed: list[_TrustEpoch] = []
+    for index, item in enumerate(candidate):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"trust epoch {index}: must be an object")
+
+        missing = {"start", "end", "root"} - set(item)
+        if missing:
+            raise ValueError(f"trust epoch {index}: missing keys: {sorted(missing)}")
+        unknown = set(item) - {"start", "end", "root"}
+        if unknown:
+            raise ValueError(f"trust epoch {index}: unknown keys: {sorted(unknown)}")
+
+        start, end, root = item["start"], item["end"], item["root"]
+        for name, value in (("start", start), ("end", end)):
+            # NOTE: `bool` is a subclass of `int`, but booleans are not
+            # valid time endpoints.
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"trust epoch {index}: {name} must be a Unix timestamp "
+                    "in whole seconds"
+                )
+
+        if not isinstance(root, Mapping):
+            raise ValueError(
+                f"trust epoch {index}: root must be a Sigstore TrustedRoot JSON object"
+            )
+
+        # Deep-copy the caller's root object, so that later caller-side
+        # mutations cannot affect the loaded configuration.
+        try:
+            trusted_root = TrustedRoot(
+                _TrustedRoot().from_dict(copy.deepcopy(dict(root)))
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"trust epoch {index}: invalid trusted root: {exc}"
+            ) from exc
+
+        try:
+            epoch = _TrustEpoch(start=start, end=end, trusted_root=trusted_root)
+        except (OverflowError, ValueError, OSError) as exc:
+            raise ValueError(
+                f"trust epoch {index}: invalid time endpoint: {exc}"
+            ) from exc
+
+        if epoch.start >= epoch.end:
+            raise ValueError(
+                f"trust epoch {index}: empty interval ({epoch.start} >= {epoch.end})"
+            )
+
+        parsed.append(epoch)
+
+    # Intervals may be unordered and may contain gaps, but must not
+    # overlap. Since intervals are half-open, adjacent intervals (one's
+    # `end` equal to the next's `start`) do not overlap.
+    ordered = sorted(parsed, key=lambda epoch: (epoch.start, epoch.end))
+    for previous, current in zip(ordered, ordered[1:]):
+        if current.start < previous.end:
+            raise ValueError(f"trust epochs must not overlap: {previous} and {current}")
+
+    return tuple(parsed)
+
+
 class Verifier:
     """
     The primary API for verification operations.
@@ -210,6 +354,8 @@ class Verifier:
             for parent_cert in trusted_root.get_fulcio_certs()
         ]
         self._trusted_root = trusted_root
+        self._trust_epochs: tuple[_TrustEpoch, ...] | None = None
+        self._epoch_override = threading.local()
 
     @classmethod
     def production(cls, *, offline: bool = False) -> Verifier:
@@ -251,13 +397,102 @@ class Verifier:
             trusted_root=trust_config.trusted_root,
         )
 
+    @classmethod
+    def from_trust_epochs(cls, epochs: Sequence[Mapping[str, Any]]) -> Verifier:
+        """
+        Return a `Verifier` instance that verifies against a sequence of
+        trust epochs.
+
+        `epochs` must be a non-empty list of objects, each with exactly
+        three members:
+
+        * `start` and `end`: the epoch's half-open time interval, as UTC
+          Unix timestamps in whole seconds (`start` inclusive, `end`
+          exclusive);
+        * `root`: a Sigstore `TrustedRoot` JSON object that is
+          authoritative for the interval.
+
+        Intervals may be unordered and may contain gaps, but must not
+        overlap or be empty. The configuration is copied, so later changes
+        to `epochs` (or its nested objects) do not affect the verifier.
+
+        Under the resulting verifier, a bundle verifies if and only if
+        exactly one epoch accepts it: the bundle's certificate chain, SCT,
+        Rekor entry, and signed timestamps must all verify against that
+        epoch's root, and every trusted time established under that root
+        (verified TSA timestamps, plus the Rekor integrated time when it is
+        bound by a verified inclusion promise) must fall within the epoch's
+        interval. The bare log time field and the current clock are not
+        sources of trusted time.
+
+        Raises `ValueError` if `epochs` does not conform to the format
+        above.
+        """
+        trust_epochs = _validate_trust_epochs(epochs)
+        return cls._from_validated_trust_epochs(trust_epochs)
+
+    @classmethod
+    def _from_validated_trust_epochs(
+        cls, trust_epochs: tuple[_TrustEpoch, ...]
+    ) -> Verifier:
+        """
+        Create a `Verifier` from already-validated trust epochs.
+
+        @api private
+        """
+        verifier = cls.__new__(cls)
+        verifier._rekor = RekorClient.production()
+        # The base trusted root is unused in epoch mode: every verification
+        # selects an epoch and uses that epoch's root. We still point it at
+        # the first epoch's root so that the attribute is always set.
+        verifier._trusted_root = trust_epochs[0].trusted_root
+        verifier._fulcio_certificate_chain = trust_epochs[0]._fulcio_certificate_chain
+        verifier._trust_epochs = trust_epochs
+        verifier._epoch_override = threading.local()
+        return verifier
+
+    def replace_trust_epochs(self, epochs: Sequence[Mapping[str, Any]]) -> None:
+        """
+        Atomically replace this verifier's trust epochs.
+
+        `epochs` has the same format as for `Verifier.from_trust_epochs`;
+        the new configuration is copied, so later caller-side mutations do
+        not affect the verifier.
+
+        The new configuration is fully validated before it is installed: if
+        `epochs` is invalid, `ValueError` is raised and the verifier's
+        existing configuration is left unchanged. Verification calls that
+        begin before the replacement takes effect continue to use the
+        previous configuration; calls that begin afterwards use the new
+        one.
+        """
+        self._trust_epochs = _validate_trust_epochs(epochs)
+
+    def _current_epochs(self) -> tuple[_TrustEpoch, ...] | None:
+        """
+        Return the trust epoch configuration for the current verification
+        call.
+
+        This is the snapshot captured by an in-flight `verify_quorum` call
+        on the current thread, if any, and the verifier's current
+        configuration otherwise.
+        """
+        override = getattr(self._epoch_override, "value", _NO_EPOCH_OVERRIDE)
+        if override is not _NO_EPOCH_OVERRIDE:
+            return cast("tuple[_TrustEpoch, ...] | None", override)
+        return self._trust_epochs
+
     def _verify_signed_timestamp(
-        self, timestamp_response: TimeStampResponse, signature: bytes
+        self,
+        trusted_root: TrustedRoot,
+        timestamp_response: TimeStampResponse,
+        signature: bytes,
     ) -> TimestampVerificationResult | None:
         """
-        Verify a Signed Timestamp using the TSA provided by the Trusted Root.
+        Verify a Signed Timestamp using the TSA provided by the given
+        trusted root.
         """
-        cert_authorities = self._trusted_root.get_timestamp_authorities()
+        cert_authorities = trusted_root.get_timestamp_authorities()
         for certificate_authority in cert_authorities:
             certificates = certificate_authority.certificates(allow_expired=True)
 
@@ -298,7 +533,7 @@ class Verifier:
         return None
 
     def _verify_timestamp_authority(
-        self, bundle: Bundle
+        self, trusted_root: TrustedRoot, bundle: Bundle
     ) -> list[TimestampVerificationResult]:
         """
         Verify that the given bundle has been timestamped by a trusted timestamp authority
@@ -324,13 +559,17 @@ class Verifier:
             verified_timestamp
             for tsr in timestamp_responses
             if (
-                verified_timestamp := self._verify_signed_timestamp(tsr, signature_hash)
+                verified_timestamp := self._verify_signed_timestamp(
+                    trusted_root, tsr, signature_hash
+                )
             )
         ]
 
         return verified_timestamps
 
-    def _establish_time(self, bundle: Bundle) -> list[TimestampVerificationResult]:
+    def _establish_time(
+        self, trusted_root: TrustedRoot, bundle: Bundle
+    ) -> list[TimestampVerificationResult]:
         """
         Establish the time for bundle verification.
 
@@ -343,14 +582,14 @@ class Verifier:
         # If a timestamp from the timestamping service is available, the Verifier MUST
         # perform path validation using the timestamp from the Timestamping Service.
         if bundle.verification_material.timestamp_verification_data.rfc3161_timestamps:
-            if not self._trusted_root.get_timestamp_authorities():
+            if not trusted_root.get_timestamp_authorities():
                 msg = (
                     "no Timestamp Authorities have been provided to validate this "
                     "bundle but it contains a signed timestamp"
                 )
                 raise VerificationError(msg)
 
-            timestamp_from_tsa = self._verify_timestamp_authority(bundle)
+            timestamp_from_tsa = self._verify_timestamp_authority(trusted_root, bundle)
             if len(timestamp_from_tsa) < VERIFY_TIMESTAMP_THRESHOLD:
                 msg = (
                     f"not enough timestamps validated to meet the validation "
@@ -377,7 +616,10 @@ class Verifier:
         return verified_timestamps
 
     def _verify_chain_at_time(
-        self, certificate: X509, timestamp_result: TimestampVerificationResult
+        self,
+        fulcio_certificate_chain: list[X509],
+        certificate: X509,
+        timestamp_result: TimestampVerificationResult,
     ) -> list[X509]:
         """
         Verify the validity of the certificate chain at the given time.
@@ -394,7 +636,7 @@ class Verifier:
         # *want* the "long" chain behavior of performing path validation
         # down to a self-signed root.
         store.set_flags(X509StoreFlags.X509_STRICT)
-        for parent_cert_ossl in self._fulcio_certificate_chain:
+        for parent_cert_ossl in fulcio_certificate_chain:
             store.add_cert(parent_cert_ossl)
 
         store.set_time(timestamp_result.time)
@@ -408,12 +650,33 @@ class Verifier:
         except X509StoreContextError as e:
             raise VerificationError(f"failed to build chain: {e}")
 
+    def _check_signing_cert_profile(self, cert: Certificate) -> None:
+        """
+        Verify the signing certificate against the Sigstore X.509 profile.
+
+        Raises `VerificationError` on failure.
+        """
+        usage_ext = cert.extensions.get_extension_for_class(KeyUsage)
+        if not usage_ext.value.digital_signature:
+            raise VerificationError("Key usage is not of type `digital signature`")
+
+        extended_usage_ext = cert.extensions.get_extension_for_class(ExtendedKeyUsage)
+        if ExtendedKeyUsageOID.CODE_SIGNING not in extended_usage_ext.value:
+            raise VerificationError("Extended usage does not contain `code signing`")
+
     def _verify_common_signing_cert(
-        self, bundle: Bundle, policy: VerificationPolicy
+        self,
+        bundle: Bundle,
+        policy: VerificationPolicy,
+        epochs: tuple[_TrustEpoch, ...] | None,
     ) -> None:
         """
         Performs the signing certificate verification steps that are shared between
         `verify_dsse` and `verify_artifact`.
+
+        `epochs` is the trust epoch configuration captured at the start of
+        the calling verification, or `None` if the verifier is not
+        configured with trust epochs.
 
         Raises `VerificationError` on all failures.
         """
@@ -440,20 +703,11 @@ class Verifier:
         # MUST perform steps (7) and (8) separately, since they vary based on
         # the kind of verification being performed (i.e. hashedrekord, DSSE, etc.)
 
-        cert = bundle.signing_certificate
+        if epochs is not None:
+            self._verify_common_signing_cert_with_epochs(bundle, policy, epochs)
+            return
 
-        # NOTE: The `X509Store` object currently cannot have its time reset once the `set_time`
-        # method been called on it. To get around this, we construct a new one for every `verify`
-        # call.
-        store = X509Store()
-        # NOTE: By explicitly setting the flags here, we ensure that OpenSSL's
-        # PARTIAL_CHAIN default does not change on us. Enabling PARTIAL_CHAIN
-        # would be strictly more conformant of OpenSSL, but we currently
-        # *want* the "long" chain behavior of performing path validation
-        # down to a self-signed root.
-        store.set_flags(X509StoreFlags.X509_STRICT)
-        for parent_cert_ossl in self._fulcio_certificate_chain:
-            store.add_cert(parent_cert_ossl)
+        cert = bundle.signing_certificate
 
         # (0): Establishing a Time for the Signature
         # First, establish a time for the signature. This timestamp is required to
@@ -461,7 +715,7 @@ class Verifier:
         # While this step is optional and only performed if timestamp data has been
         # provided within the bundle, providing a signed timestamp without a TSA to
         # verify it result in a VerificationError.
-        verified_timestamps = self._establish_time(bundle)
+        verified_timestamps = self._establish_time(self._trusted_root, bundle)
         if not verified_timestamps:
             raise VerificationError("not enough sources of verified time")
 
@@ -471,7 +725,9 @@ class Verifier:
         cert_ossl = X509.from_cryptography(cert)
         chain: list[X509] = []
         for vts in verified_timestamps:
-            chain = self._verify_chain_at_time(cert_ossl, vts)
+            chain = self._verify_chain_at_time(
+                self._fulcio_certificate_chain, cert_ossl, vts
+            )
 
         # (2): verify the signing certificate's SCT.
         try:
@@ -485,13 +741,7 @@ class Verifier:
 
         # (3): verify the signing certificate against the Sigstore
         #      X.509 profile and verify against the given `VerificationPolicy`.
-        usage_ext = cert.extensions.get_extension_for_class(KeyUsage)
-        if not usage_ext.value.digital_signature:
-            raise VerificationError("Key usage is not of type `digital signature`")
-
-        extended_usage_ext = cert.extensions.get_extension_for_class(ExtendedKeyUsage)
-        if ExtendedKeyUsageOID.CODE_SIGNING not in extended_usage_ext.value:
-            raise VerificationError("Extended usage does not contain `code signing`")
+        self._check_signing_cert_profile(cert)
 
         policy.verify(cert)
 
@@ -517,6 +767,108 @@ class Verifier:
             raise VerificationError(
                 "invalid signing cert: expired at time of Rekor entry"
             )
+
+    def _verify_common_signing_cert_with_epochs(
+        self,
+        bundle: Bundle,
+        policy: VerificationPolicy,
+        epochs: tuple[_TrustEpoch, ...],
+    ) -> None:
+        """
+        The trust epoch variant of `_verify_common_signing_cert`.
+
+        The bundle must be accepted by exactly one of `epochs`; the
+        certificate policy is applied only after that single epoch has been
+        selected, and at most once.
+
+        Raises `VerificationError` on all failures.
+        """
+        matching = [epoch for epoch in epochs if self._epoch_accepts(bundle, epoch)]
+        if not matching:
+            raise VerificationError("bundle is not covered by any trust epoch")
+        if len(matching) > 1:
+            raise VerificationError(
+                f"bundle is covered by multiple trust epochs ({len(matching)})"
+            )
+
+        # (3): verify the signing certificate against the Sigstore X.509
+        #      profile and the given `VerificationPolicy`. This happens
+        #      exactly once, after the bundle's epoch has been selected.
+        cert = bundle.signing_certificate
+        self._check_signing_cert_profile(cert)
+
+        policy.verify(cert)
+
+        _logger.debug("Successfully verified signing certificate validity...")
+
+    def _epoch_accepts(self, bundle: Bundle, epoch: _TrustEpoch) -> bool:
+        """
+        Return `True` if `bundle` verifies under `epoch`'s trusted root and
+        every trusted time established under that root falls within
+        `epoch`'s interval.
+
+        This performs the trust-dependent subset of verification (steps
+        (0) through (6) of `_verify_common_signing_cert`, minus the
+        certificate policy): certificate chain building, SCT verification,
+        Rekor log entry verification, and signed timestamp verification,
+        all against `epoch`'s root.
+        """
+        entry = bundle.log_entry
+        try:
+            # (4)+(5), first: the Rekor integrated time only counts as a
+            # trusted time if the inclusion promise that binds it verifies
+            # against this epoch's Rekor keys. The bare log time field (and
+            # the current clock) are not sources of trusted time.
+            entry._verify(epoch.trusted_root.rekor_keyring(KeyringPurpose.VERIFY))
+
+            # (0): establish trusted times under this epoch's root.
+            verified_timestamps = self._establish_time(epoch.trusted_root, bundle)
+            if not verified_timestamps:
+                raise VerificationError("not enough sources of verified time")
+
+            # There must be at least one trusted time, and every trusted
+            # time must fall within the epoch's interval.
+            for vts in verified_timestamps:
+                if not epoch._contains(vts.time):
+                    raise VerificationError(
+                        f"verified time {vts.time} is outside of trust epoch {epoch}"
+                    )
+
+            # (1): the certificate chain must be valid at every trusted
+            #      time.
+            cert_ossl = X509.from_cryptography(bundle.signing_certificate)
+            chain: list[X509] = []
+            for vts in verified_timestamps:
+                chain = self._verify_chain_at_time(
+                    epoch._fulcio_certificate_chain, cert_ossl, vts
+                )
+
+            # (2): verify the signing certificate's SCT against this
+            #      epoch's CT log keys.
+            verify_sct(
+                bundle.signing_certificate,
+                [parent_cert.to_cryptography() for parent_cert in chain],
+                epoch.trusted_root.ct_keyring(KeyringPurpose.VERIFY),
+            )
+
+            # (6): verify that the log entry was integrated circa the
+            #      signing certificate's validity period.
+            integrated_time = datetime.fromtimestamp(
+                entry.integrated_time, tz=timezone.utc
+            )
+            if not (
+                bundle.signing_certificate.not_valid_before_utc
+                <= integrated_time
+                <= bundle.signing_certificate.not_valid_after_utc
+            ):
+                raise VerificationError(
+                    "invalid signing cert: expired at time of Rekor entry"
+                )
+        except Error as exc:
+            _logger.debug(f"bundle not accepted by trust epoch {epoch}: {exc}")
+            return False
+
+        return True
 
     def _verify_dsse_contents(self, bundle: Bundle) -> tuple[str, bytes]:
         """
@@ -645,10 +997,30 @@ class Verifier:
         performed; users of this API **must** assert that `type` is known
         to them before proceeding to handle `payload` in an application-dependent
         manner.
+
+        When the verifier is configured with trust epochs (see
+        `Verifier.from_trust_epochs`), the bundle must be accepted by
+        exactly one epoch, and `policy` is applied only after that epoch
+        has been selected.
+        """
+        return self._verify_dsse_with_epochs(
+            bundle, policy, epochs=self._current_epochs()
+        )
+
+    def _verify_dsse_with_epochs(
+        self,
+        bundle: Bundle,
+        policy: VerificationPolicy,
+        epochs: tuple[_TrustEpoch, ...] | None,
+    ) -> tuple[str, bytes]:
+        """
+        `verify_dsse` against an explicit trust configuration snapshot.
+
+        @api private
         """
 
         # (1) through (6) are performed by `_verify_common_signing_cert`.
-        self._verify_common_signing_cert(bundle, policy)
+        self._verify_common_signing_cert(bundle, policy, epochs)
 
         # (7) and (8) are performed by `_verify_dsse_contents`.
         return self._verify_dsse_contents(bundle)
@@ -669,11 +1041,32 @@ class Verifier:
 
         `policy` is the `VerificationPolicy` to verify against.
 
+        When the verifier is configured with trust epochs (see
+        `Verifier.from_trust_epochs`), the bundle must be accepted by
+        exactly one epoch, and `policy` is applied only after that epoch
+        has been selected.
+
         On failure, this method raises `VerificationError`.
+        """
+        self._verify_artifact_with_epochs(
+            input_, bundle, policy, epochs=self._current_epochs()
+        )
+
+    def _verify_artifact_with_epochs(
+        self,
+        input_: bytes | Hashed,
+        bundle: Bundle,
+        policy: VerificationPolicy,
+        epochs: tuple[_TrustEpoch, ...] | None,
+    ) -> None:
+        """
+        `verify_artifact` against an explicit trust configuration snapshot.
+
+        @api private
         """
 
         # (1) through (6) are performed by `_verify_common_signing_cert`.
-        self._verify_common_signing_cert(bundle, policy)
+        self._verify_common_signing_cert(bundle, policy, epochs)
 
         # (7) and (8) are performed by `_verify_artifact_contents`.
         self._verify_artifact_contents(input_, bundle)
@@ -713,6 +1106,13 @@ class Verifier:
         is returned. If no complete assignment exists, `VerificationError` is
         raised.
 
+        When the verifier is configured with trust epochs (see
+        `Verifier.from_trust_epochs`), the entire call uses the single
+        configuration version in effect at its start; individual bundles
+        may be accepted by different epochs within that configuration, and
+        a bundle accepted by no epoch (or by several) is treated as a
+        verification failure.
+
         `ValueError` is raised if `roles` does not conform to the policy
         format described above.
         """
@@ -720,35 +1120,47 @@ class Verifier:
 
         hashed_input = sha256_digest(input_)
 
-        # Verify each bundle independently, collecting the distinct
-        # `(issuer, SAN)` identities of the signers whose bundles verify
-        # against `input_`. Bundles that fail verification don't participate.
-        signers: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
-        for bundle in bundles:
-            try:
-                self._verify_bundle_against_input(hashed_input, bundle)
-            except (Error, ValueError) as exc:
-                # Bundles that fail verification (including malformed log
-                # entry bodies) don't participate in the quorum.
-                _logger.debug(
-                    f"quorum: ignoring bundle that failed verification: {exc}"
-                )
-                continue
+        # Capture the trust configuration once: the entire quorum call uses
+        # this single version, even if the configuration is concurrently
+        # replaced mid-call. Individual bundles may still be accepted by
+        # different epochs within that configuration.
+        previous = getattr(self._epoch_override, "value", _NO_EPOCH_OVERRIDE)
+        self._epoch_override.value = self._trust_epochs
+        try:
+            # Verify each bundle independently, collecting the distinct
+            # `(issuer, SAN)` identities of the signers whose bundles verify
+            # against `input_`. Bundles that fail verification don't participate.
+            signers: list[tuple[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for bundle in bundles:
+                try:
+                    self._verify_bundle_against_input(hashed_input, bundle)
+                except (Error, ValueError) as exc:
+                    # Bundles that fail verification (including malformed log
+                    # entry bodies) don't participate in the quorum.
+                    _logger.debug(
+                        f"quorum: ignoring bundle that failed verification: {exc}"
+                    )
+                    continue
 
-            identity = _certificate_single_identity(bundle.signing_certificate)
-            if identity is None:
-                _logger.debug(
-                    "quorum: ignoring bundle whose certificate has no unambiguous "
-                    "signing identity"
-                )
-                continue
+                identity = _certificate_single_identity(bundle.signing_certificate)
+                if identity is None:
+                    _logger.debug(
+                        "quorum: ignoring bundle whose certificate has no unambiguous "
+                        "signing identity"
+                    )
+                    continue
 
-            # NOTE: `identity` is `(issuer, SAN)`, so re-issuance or
-            # re-submission of the same signer does not increase the count.
-            if identity not in seen:
-                seen.add(identity)
-                signers.append(identity)
+                # NOTE: `identity` is `(issuer, SAN)`, so re-issuance or
+                # re-submission of the same signer does not increase the count.
+                if identity not in seen:
+                    seen.add(identity)
+                    signers.append(identity)
+        finally:
+            if previous is _NO_EPOCH_OVERRIDE:
+                del self._epoch_override.value
+            else:
+                self._epoch_override.value = previous
 
         assignment = _assign_quorum_roles(validated_roles, signers)
         if assignment is None:

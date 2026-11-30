@@ -8,6 +8,19 @@ All versions prior to 0.9.0 are untracked.
 
 ## [Unreleased]
 
+### Added
+
+* API: `Verifier.from_trust_epochs` and `Verifier.replace_trust_epochs`
+  allow verification against a sequence of trust epochs (a half-open time
+  interval plus the Sigstore `TrustedRoot` that is authoritative for it),
+  for verifying artifacts against historical roots of trust. A bundle
+  verifies only when exactly one epoch accepts it; configuration
+  replacement is atomic and does not affect verification calls already in
+  flight
+* CLI: `sigstore verify identity`, `sigstore verify github`, and
+  `sigstore verify quorum` now accept `--trust-epochs FILE`, verifying
+  complete bundles against a JSON trust epochs configuration
+
 ## [3.6.3]
 
 ### Fixed
