@@ -519,6 +519,183 @@ class TestFailedBundleSkipped:
         assert assignment == {"build": ("https://github.com/login/oauth", "a@tny.town")}
 
 
+class _ReadOnlyStream:
+    """A binary stream that only exposes `read(size)`."""
+
+    def __init__(self, data: bytes, *, max_chunk: int = 128 * 1024):
+        self._data = data
+        self._offset = 0
+        self._max_chunk = max_chunk
+        self.closed = False
+        self.requests: list[int] = []
+
+    def read(self, size: int) -> bytes:
+        assert not self.closed
+        self.requests.append(size)
+        n = min(size, self._max_chunk)
+        chunk = self._data[self._offset : self._offset + n]
+        self._offset += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestStreamingInput:
+    """`verify_quorum` accepts streams exposing only `read(size)`."""
+
+    @pytest.fixture
+    def verifier(self, asset) -> Verifier:
+        verifier = Verifier.staging(offline=True)
+        authority = CertificateAuthority.from_json(asset("tsa/ca.json").as_posix())
+        verifier._trusted_root._inner.timestamp_authorities = [authority._inner]
+        return verifier
+
+    def test_read_only_stream(self, verifier, asset):
+        bundle = Bundle.from_json(asset("bundle.txt.sigstore").read_bytes())
+        stream = _ReadOnlyStream(asset("bundle.txt").read_bytes())
+
+        assignment = verifier.verify_quorum(
+            stream,
+            [bundle],
+            {"build": [["https://github.com/login/oauth", "a@tny.town"]]},
+        )
+        assert assignment == {"build": ("https://github.com/login/oauth", "a@tny.town")}
+        # The caller's stream is neither rewound nor closed, and every request
+        # was bounded.
+        assert not stream.closed
+        assert all(size <= 128 * 1024 for size in stream.requests)
+
+    def test_short_reads(self, verifier, asset):
+        bundle = Bundle.from_json(asset("bundle.txt.sigstore").read_bytes())
+        stream = _ReadOnlyStream(asset("bundle.txt").read_bytes(), max_chunk=7)
+
+        assignment = verifier.verify_quorum(
+            stream,
+            [bundle],
+            {"build": [["https://github.com/login/oauth", "a@tny.town"]]},
+        )
+        assert assignment == {"build": ("https://github.com/login/oauth", "a@tny.town")}
+
+    def test_oserror_while_hashing_propagates(self, verifier, asset):
+        bundle = Bundle.from_json(asset("bundle.txt.sigstore").read_bytes())
+
+        class _BrokenStream:
+            def __init__(self):
+                self.calls = 0
+
+            def read(self, size: int) -> bytes:
+                self.calls += 1
+                if self.calls == 1:
+                    return b"x" * size
+                raise OSError("boom")
+
+        with pytest.raises(OSError, match="boom"):
+            verifier.verify_quorum(
+                _BrokenStream(),
+                [bundle],
+                {"build": [["https://github.com/login/oauth", "a@tny.town"]]},
+            )
+
+
+class TestOnePassBundles:
+    """`bundles` may be a one-pass iterable, consumed lazily."""
+
+    def test_generator(self, asset):
+        verifier = Verifier.staging(offline=True)
+        authority = CertificateAuthority.from_json(asset("tsa/ca.json").as_posix())
+        verifier._trusted_root._inner.timestamp_authorities = [authority._inner]
+
+        bundles = (
+            Bundle.from_json(asset(name).read_bytes())
+            for name in ("bundle.txt.sigstore", "tsa/bundle.txt.sigstore")
+        )
+        roles = {
+            "build": [["https://github.com/login/oauth", "a@tny.town"]],
+            "review": [
+                ["https://accounts.google.com", "alexis.challande@trailofbits.com"]
+            ],
+        }
+
+        assignment = verifier.verify_quorum(
+            asset("bundle.txt").read_bytes(), bundles, roles
+        )
+        assert assignment["build"] == ("https://github.com/login/oauth", "a@tny.town")
+        assert assignment["review"] == (
+            "https://accounts.google.com",
+            "alexis.challande@trailofbits.com",
+        )
+
+    def test_oserror_from_bundle_iterator_propagates(self, monkeypatch):
+        import pretend
+
+        from sigstore.verify import verifier as verifier_module
+
+        verifier = Verifier.staging(offline=True)
+
+        # Avoid needing a real bundle to reach the iterator's failure.
+        monkeypatch.setattr(
+            verifier, "_verify_bundle_against_input", lambda hashed, bundle: None
+        )
+        monkeypatch.setattr(
+            verifier_module, "_certificate_single_identity", lambda cert: ("i", "x")
+        )
+
+        def _bundles():
+            yield pretend.stub(signing_certificate=pretend.stub())
+            raise OSError("boom")
+
+        with pytest.raises(OSError, match="boom"):
+            verifier.verify_quorum(b"data", _bundles(), {"build": [["i", "x"]]})
+
+    def test_previous_bundle_released_before_next(self, monkeypatch):
+        """
+        The verifier must not hold onto a bundle (nor its body, certificate,
+        or signature) while pulling the next one from the iterator.
+        """
+        import weakref
+
+        import pretend
+
+        from sigstore.verify import verifier as verifier_module
+
+        verifier = Verifier.staging(offline=True)
+        monkeypatch.setattr(
+            verifier, "_verify_bundle_against_input", lambda hashed, bundle: None
+        )
+        monkeypatch.setattr(
+            verifier_module, "_certificate_single_identity", lambda cert: cert._id
+        )
+
+        identities = [("i", "a"), ("i", "b")]
+        refs: list[weakref.ref] = []
+        alive_at_pull: list[bool] = []
+
+        def _bundles():
+            for identity in identities:
+                # Any bundle yielded earlier must already be unreachable by the
+                # time the verifier pulls the next one.
+                alive_at_pull.extend(ref() is not None for ref in refs)
+                bundle = pretend.stub(
+                    signing_certificate=pretend.stub(_id=identity),
+                )
+                refs.append(weakref.ref(bundle))
+                yield bundle
+                del bundle
+
+        assignment = verifier.verify_quorum(
+            b"data",
+            _bundles(),
+            {"build": [("i", "a")], "review": [("i", "b")]},
+        )
+        assert assignment == {"build": ("i", "a"), "review": ("i", "b")}
+
+        # The verifier released the first bundle before asking for the
+        # second, and holds none of them after the loop.
+        assert alive_at_pull == [False]
+        assert all(ref() is None for ref in refs)
+
+
 class TestMixedArtifactAndDsse:
     """
     Artifact (hashedrekord) and DSSE bundles may be mixed within a quorum.

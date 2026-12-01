@@ -74,6 +74,75 @@ def test_sha256_streaming(size):
     assert expected_digest == actual_digest
 
 
+def test_sha256_streaming_starts_at_current_position():
+    buf = b"prefix" + b"x" * 1024
+    stream = io.BytesIO(buf)
+    stream.seek(len(b"prefix"))
+
+    expected_digest = hashlib.sha256(b"x" * 1024).digest()
+    assert utils._sha256_streaming(stream) == expected_digest
+    # The stream is consumed, not rewound.
+    assert stream.tell() == len(buf)
+
+
+class _ReadOnlyStream:
+    """
+    A binary stream that only exposes `read(size)`, for exercising streams
+    without `readinto`.
+    """
+
+    def __init__(self, data: bytes, *, max_chunk: int = 128 * 1024):
+        self._data = data
+        self._offset = 0
+        self._max_chunk = max_chunk
+        self.closed = False
+        self.requests: list[int] = []
+
+    def read(self, size: int) -> bytes:
+        assert not self.closed
+        self.requests.append(size)
+        # Deliberately short-read: return at most `max_chunk` bytes.
+        n = min(size, self._max_chunk)
+        chunk = self._data[self._offset : self._offset + n]
+        self._offset += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_sha256_streaming_read_only():
+    buf = b"x" * (3 * 128 * 1024 + 17)
+    stream = _ReadOnlyStream(buf)
+
+    assert utils._sha256_streaming(stream) == hashlib.sha256(buf).digest()
+    assert not stream.closed
+    assert all(size <= 128 * 1024 for size in stream.requests)
+
+
+def test_sha256_streaming_short_reads():
+    # Every `read` returns a single byte; the digest still covers everything.
+    buf = b"x" * 32
+    stream = _ReadOnlyStream(buf, max_chunk=1)
+
+    assert utils._sha256_streaming(stream) == hashlib.sha256(buf).digest()
+
+
+def test_sha256_streaming_read_oserror_propagates():
+    class _BrokenStream:
+        def __init__(self):
+            self.calls = 0
+
+        def read(self, size: int) -> bytes:
+            self.calls += 1
+            if self.calls == 1:
+                return b"x" * size
+            raise OSError("boom")
+
+    with pytest.raises(OSError, match="boom"):
+        utils._sha256_streaming(_BrokenStream())
+
+
 def test_load_pem_public_key_format():
     keybytes = b"-----BEGIN PUBLIC KEY-----\nbleh\n-----END PUBLIC KEY-----"
     with pytest.raises(

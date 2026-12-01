@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, Optional, TextIO, Union
@@ -1126,9 +1127,15 @@ def _verify_quorum(args: argparse.Namespace) -> None:
     * 0: a complete role assignment was found (written as JSON to stdout);
     * 1: verification succeeded for some bundles but no complete assignment
          exists;
-    * 2: invalid arguments, an invalid role policy, or an unreadable file.
+    * 2: invalid arguments, an invalid role policy, or a file that could not
+         be read.
 
-    Bundles that are malformed or fail verification are skipped.
+    The artifact is streamed through the verifier rather than buffered. The
+    `--bundle` files are consumed one at a time, in the order given, each
+    exactly once. Bundles that are malformed or fail verification are
+    skipped, but a bundle file that cannot be read is fatal (exit 2), even
+    when an earlier bundle already completed the role assignment. The
+    assignment is only written to stdout once every bundle has been read.
     """
 
     # Load and validate the role policy. Malformed JSON or an invalid policy
@@ -1146,30 +1153,31 @@ def _verify_quorum(args: argparse.Namespace) -> None:
     except ValueError as exc:
         _invalid_arguments(args, f"Invalid role policy {roles_path}: {exc}")
 
-    # The input must be a readable file.
+    # The input must be a readable file. It is hashed incrementally, from
+    # within `verify_quorum`, so the artifact is never read into memory in
+    # its entirety.
     input_path = args.file
     if not input_path.is_file():
         _invalid_arguments(args, f"Input must be a file: {input_path}")
-    try:
-        input_ = input_path.read_bytes()
-    except OSError as exc:
-        _invalid_arguments(args, f"Unable to read input file {input_path}: {exc}")
 
-    # Load every supplied bundle, skipping any that are malformed. An
-    # unreadable bundle file is an argument error (exit 2).
-    bundles: list[Bundle] = []
-    for bundle_path in args.bundles:
-        if not bundle_path.is_file():
-            _invalid_arguments(args, f"Bundle must be a file: {bundle_path}")
-        try:
-            bundle_bytes = bundle_path.read_bytes()
-        except OSError as exc:
-            _invalid_arguments(args, f"Unable to read bundle file {bundle_path}: {exc}")
+    def _bundles() -> Iterator[Bundle]:
+        """
+        Lazily read each `--bundle` file, in order and exactly once.
 
-        try:
-            bundles.append(Bundle.from_json(bundle_bytes))
-        except (Error, ValueError) as exc:
-            _logger.warning(f"Skipping malformed bundle {bundle_path}: {exc}")
+        Each file is read and parsed, and its raw bytes released, before it is
+        handed to the verifier. Readable bundles that cannot be parsed are
+        skipped. Read errors are allowed to propagate, so that verification
+        fails as a whole rather than silently ignoring a bundle.
+        """
+        for bundle_path in args.bundles:
+            try:
+                bundle = Bundle.from_json(bundle_path.read_bytes())
+            except (Error, ValueError) as exc:
+                _logger.warning(f"Skipping malformed bundle {bundle_path}: {exc}")
+                continue
+            yield bundle
+            # Release the previous bundle before reading the next file.
+            bundle = None
 
     # Select the verifier to use.
     if args.staging:
@@ -1188,11 +1196,14 @@ def _verify_quorum(args: argparse.Namespace) -> None:
         verifier = Verifier.production(offline=args.offline)
 
     try:
-        assignment = verifier.verify_quorum(
-            input_=input_,
-            bundles=bundles,
-            roles=validated_roles,
-        )
+        with input_path.open(mode="rb") as input_:
+            assignment = verifier.verify_quorum(
+                input_=input_,
+                bundles=_bundles(),
+                roles=validated_roles,
+            )
+    except OSError as exc:
+        _invalid_arguments(args, f"Unable to read verification materials: {exc}")
     except VerificationError as exc:
         _logger.error(f"FAIL: {input_path}")
         exc.log_and_exit(_logger, args.verbose >= 1)

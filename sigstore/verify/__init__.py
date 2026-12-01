@@ -59,6 +59,22 @@ assignment = verifier.verify_quorum(
 )
 print(assignment)  # {"build": (issuer, identity), "review": (issuer, identity)}
 ```
+
+For large artifacts, `verify_quorum` also accepts a binary stream of its input.
+The stream only needs `read(size)`; it is hashed from its current position in
+chunks of at most 128 KiB, and is never rewound, read whole, or closed:
+
+```python
+with Path("foo.txt").open("rb") as input_:
+    assignment = verifier.verify_quorum(
+        input_,
+        (Bundle.from_json(p.read_bytes()) for p in bundle_paths),
+        roles,
+    )
+```
+
+`bundles` may likewise be a one-pass iterable: each bundle is verified and
+released before the next is retrieved.
 """
 
 from sigstore.verify import policy, verifier

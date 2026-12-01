@@ -162,9 +162,21 @@ def sha256_digest(
     )
 
 
+# Per coreutils' ioblksize.h: 128KB performs optimally across a range
+# of systems in terms of minimizing syscall overhead.
+_SHA256_CHUNK_SIZE = 128 * 1024
+
+
 def _sha256_streaming(io: IO[bytes]) -> bytes:
     """
-    Compute the SHA256 of a stream.
+    Compute the SHA256 of a stream, starting at the stream's current position.
+
+    The stream is only ever asked for at most 128 KiB at a time. It is never
+    rewound, consumed with a single unbounded read, or closed: both
+    `readinto(size)`-style and `read(size)`-style streams are supported.
+
+    Short reads are handled by continuing to read until an empty read is
+    observed.
 
     This function does its own internal buffering, so an unbuffered stream
     should be supplied for optimal performance.
@@ -183,14 +195,25 @@ def _sha256_streaming(io: IO[bytes]) -> bytes:
     # See: https://github.com/sigstore/sigstore-python/pull/329#discussion_r1041215972
 
     sha256 = hashlib.sha256()
-    # Per coreutils' ioblksize.h: 128KB performs optimally across a range
-    # of systems in terms of minimizing syscall overhead.
-    view = memoryview(bytearray(128 * 1024))
 
-    nbytes = io.readinto(view)  # type: ignore[attr-defined]
-    while nbytes:
-        sha256.update(view[:nbytes])
-        nbytes = io.readinto(view)  # type: ignore[attr-defined]
+    readinto = getattr(io, "readinto", None)
+    if callable(readinto):
+        view = memoryview(bytearray(_SHA256_CHUNK_SIZE))
+
+        nbytes = readinto(view)
+        while nbytes:
+            sha256.update(view[:nbytes])
+            nbytes = readinto(view)
+    else:
+        # NOTE: Some binary streams (e.g. `io.RawIOBase` subclasses) only
+        # expose `read(size)`. Keep requesting bounded chunks and treat an
+        # empty result as end-of-stream, regardless of how short the
+        # intermediate reads were.
+        while True:
+            chunk = io.read(_SHA256_CHUNK_SIZE)
+            if not chunk:
+                break
+            sha256.update(chunk)
 
     return sha256.digest()
 

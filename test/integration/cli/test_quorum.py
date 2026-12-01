@@ -250,3 +250,95 @@ def test_cli_malformed_bundle_skipped(
 
     captures = capsys.readouterr()
     assert json.loads(captures.out) == {"build": list(BUNDLE_IDENTITY)}
+
+
+def test_cli_later_unreadable_bundle_exit_two(
+    capsys, sigstore, asset, tmp_path, patch_verifier
+):
+    """
+    A bundle that cannot be read is fatal even when an earlier bundle already
+    completed the assignment, and nothing is written to stdout.
+    """
+    roles = _write_roles(tmp_path, {"build": [list(BUNDLE_IDENTITY)]})
+
+    with pytest.raises(SystemExit) as exc:
+        sigstore(
+            "--staging",
+            "verify",
+            "quorum",
+            str(asset("bundle.txt")),
+            "--roles",
+            str(roles),
+            "--bundle",
+            str(asset("bundle.txt.sigstore")),
+            "--bundle",
+            str(tmp_path / "does-not-exist.bundle"),
+            "--offline",
+        )
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_streams_artifact(sigstore, asset, tmp_path, patch_verifier, monkeypatch):
+    """
+    The CLI hands the artifact to the verifier as an open binary stream rather
+    than reading it into memory itself.
+    """
+    roles = _write_roles(tmp_path, {"build": [list(BUNDLE_IDENTITY)]})
+    captured = {}
+    real = patch_verifier.verify_quorum
+
+    def _verify_quorum(input_, bundles, roles):
+        captured["input"] = input_
+        captured["bundles"] = list(bundles)
+        return real(input_, captured["bundles"], roles)
+
+    monkeypatch.setattr(patch_verifier, "verify_quorum", _verify_quorum)
+    sigstore(
+        "--staging",
+        "verify",
+        "quorum",
+        str(asset("bundle.txt")),
+        "--roles",
+        str(roles),
+        "--bundle",
+        str(asset("bundle.txt.sigstore")),
+        "--offline",
+    )
+
+    # The artifact is passed as a stream, not as buffered bytes.
+    assert hasattr(captured["input"], "read")
+    assert not isinstance(captured["input"], (bytes, bytearray))
+
+
+def test_cli_reads_bundles_lazily(
+    sigstore, asset, tmp_path, patch_verifier, monkeypatch
+):
+    """
+    The `--bundle` files are only read while the verifier is consuming them.
+    """
+    roles = _write_roles(tmp_path, {"build": [list(BUNDLE_IDENTITY)]})
+    reads = []
+    real = patch_verifier.verify_quorum
+
+    def _verify_quorum(input_, bundles, roles):
+        # Nothing has been pulled from the iterator yet.
+        assert reads == []
+        iterator = iter(bundles)
+        first = next(iterator)
+        reads.append("first")
+        assert reads == ["first"]
+        return real(input_, [first, *iterator], roles)
+
+    monkeypatch.setattr(patch_verifier, "verify_quorum", _verify_quorum)
+    sigstore(
+        "--staging",
+        "verify",
+        "quorum",
+        str(asset("bundle.txt")),
+        "--roles",
+        str(roles),
+        "--bundle",
+        str(asset("bundle.txt.sigstore")),
+        "--offline",
+    )

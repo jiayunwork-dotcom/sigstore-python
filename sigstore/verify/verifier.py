@@ -20,9 +20,9 @@ from __future__ import annotations
 
 import base64
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import cast
+from typing import IO, cast
 
 import rekor_types
 from cryptography.exceptions import InvalidSignature
@@ -187,6 +187,81 @@ def _assign_quorum_roles(
         for index, role in enumerate(signer_to_role)
         if role is not None
     }
+
+
+class _QuorumRoleMatcher:
+    """
+    Incremental maximum bipartite matching between role names and verified
+    signers.
+
+    Signers are fed in one at a time, in the order they are verified. Each
+    signer is tentatively assigned to one of the roles it is eligible for,
+    reassigning earlier signers (via augmenting paths) when necessary. The
+    matching is maximum after every `add`, so a complete assignment is found
+    whenever one exists, regardless of signer order.
+
+    Only matched signers are retained (at most one per role, i.e. `R` for an
+    `R`-role policy); unmatched signers are dropped immediately. Together with
+    the role-to-candidate index derived from the policy, this keeps the state
+    well within the `R^2` identity budget.
+    """
+
+    def __init__(self, roles: Mapping[str, Sequence[tuple[str, str]]]) -> None:
+        """Build a matcher for the given role policy."""
+        self._role_names = list(roles)
+
+        # Index the policy's candidate identities by their `(issuer, SAN)`
+        # pair, so that each verified signer can be looked up against the
+        # roles it is eligible for without rescanning the policy.
+        self._role_index: dict[tuple[str, str], list[str]] = {}
+        for role, candidates in roles.items():
+            for candidate in candidates:
+                self._role_index.setdefault(candidate, []).append(role)
+
+        self._role_to_signer: dict[str, tuple[str, str]] = {}
+        self._signer_to_role: dict[tuple[str, str], str] = {}
+
+    def add(self, signer: tuple[str, str]) -> bool:
+        """
+        Add `signer` to the matching, returning whether it is now matched.
+
+        A signer that is already matched is the same person (e.g. after
+        certificate rotation) and is not counted again.
+        """
+        if signer in self._signer_to_role:
+            return True
+
+        return self._augment(signer, set())
+
+    def _augment(self, signer: tuple[str, str], visited: set[str]) -> bool:
+        for role in self._role_index.get(signer, []):
+            if role in visited:
+                continue
+            visited.add(role)
+
+            incumbent = self._role_to_signer.get(role)
+            if incumbent is None:
+                self._role_to_signer[role] = signer
+                self._signer_to_role[signer] = role
+                return True
+            if self._augment(incumbent, visited):
+                # The incumbent has been moved to another role by the
+                # recursive call; take over this one.
+                self._role_to_signer[role] = signer
+                self._signer_to_role[signer] = role
+                return True
+
+        return False
+
+    @property
+    def complete(self) -> bool:
+        """Whether every role has been assigned a distinct signer."""
+        return len(self._role_to_signer) == len(self._role_names)
+
+    @property
+    def assignment(self) -> dict[str, tuple[str, str]]:
+        """The current role-to-signer assignment, in policy order."""
+        return {role: self._role_to_signer[role] for role in self._role_names}
 
 
 class Verifier:
@@ -680,18 +755,25 @@ class Verifier:
 
     def verify_quorum(
         self,
-        input_: bytes | Hashed,
-        bundles: Sequence[Bundle],
+        input_: bytes | Hashed | IO[bytes],
+        bundles: Iterable[Bundle],
         roles: Mapping[str, Sequence[Sequence[str]]],
     ) -> dict[str, tuple[str, str]]:
         """
         Verify a quorum of signatures over a single input.
 
-        `input_` is the input to verify, either as a buffer of contents or as
-        a prehashed `Hashed` object, exactly as accepted by `verify_artifact`.
+        `input_` is the input to verify, either as a buffer of contents, as a
+        prehashed `Hashed` object, or as a binary stream exposing `read(size)`.
+        A stream is hashed from its current position: it is read in chunks of
+        at most 128 KiB, never rewound, consumed with a single unbounded read,
+        or closed. Callers remain responsible for the stream's lifetime.
 
-        `bundles` is a sequence of Sigstore `Bundle`s. Both artifact
-        (hashedrekord) and DSSE bundles are accepted, and may be mixed freely.
+        `bundles` is an iterable of Sigstore `Bundle`s. It is consumed lazily
+        and may be a one-pass iterable (e.g. a generator): each bundle is
+        verified and released before the next one is retrieved, so at most one
+        bundle's body, certificate, and signature are held at a time. Both
+        artifact (hashedrekord) and DSSE bundles are accepted, and may be
+        mixed freely.
 
         `roles` is a mapping of role names to candidate identities. Each
         candidate identity is an `[issuer, identity]` pair, where both members
@@ -714,29 +796,49 @@ class Verifier:
         raised.
 
         `ValueError` is raised if `roles` does not conform to the policy
-        format described above.
+        format described above. `OSError`s raised while reading `input_` or
+        while retrieving the next bundle from `bundles` propagate unchanged.
         """
         validated_roles = _validate_quorum_roles(cast(Mapping[object, object], roles))
 
         hashed_input = sha256_digest(input_)
 
-        # Verify each bundle independently, collecting the distinct
-        # `(issuer, SAN)` identities of the signers whose bundles verify
-        # against `input_`. Bundles that fail verification don't participate.
-        signers: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
-        for bundle in bundles:
+        # The matcher retains at most R verified identities across bundles,
+        # where R is the number of roles (one per matched role), which is
+        # comfortably within the R^2 identity budget. Unmatched signers are
+        # dropped immediately, so an arbitrarily long bundle stream cannot
+        # grow our memory usage. (Any augmenting path must start at the newly
+        # seen signer and only pass through already-matched signers, so
+        # previously unmatched signers are never needed to preserve
+        # completeness.)
+        matcher = _QuorumRoleMatcher(validated_roles)
+
+        # Iterate manually so that the previous bundle is explicitly released
+        # before the next one is pulled from the caller's (possibly one-pass)
+        # iterator. Verification must not keep a reference to a bundle once
+        # it's been processed.
+        bundle_iterator = iter(bundles)
+        while True:
+            try:
+                bundle = next(bundle_iterator)
+            except StopIteration:
+                break
+
+            identity: tuple[str, str] | None = None
             try:
                 self._verify_bundle_against_input(hashed_input, bundle)
+                identity = _certificate_single_identity(bundle.signing_certificate)
             except (Error, ValueError) as exc:
                 # Bundles that fail verification (including malformed log
                 # entry bodies) don't participate in the quorum.
                 _logger.debug(
                     f"quorum: ignoring bundle that failed verification: {exc}"
                 )
-                continue
+            finally:
+                # Drop the bundle's body, certificate, and signature before
+                # retrieving the next one.
+                del bundle
 
-            identity = _certificate_single_identity(bundle.signing_certificate)
             if identity is None:
                 _logger.debug(
                     "quorum: ignoring bundle whose certificate has no unambiguous "
@@ -744,19 +846,17 @@ class Verifier:
                 )
                 continue
 
-            # NOTE: `identity` is `(issuer, SAN)`, so re-issuance or
-            # re-submission of the same signer does not increase the count.
-            if identity not in seen:
-                seen.add(identity)
-                signers.append(identity)
+            # NOTE: `identity` is `(issuer, SAN)`. A signer that is already
+            # matched is the same person (e.g. after certificate rotation) and
+            # does not increase the count; the matcher recognizes it.
+            matcher.add(identity)
 
-        assignment = _assign_quorum_roles(validated_roles, signers)
-        if assignment is None:
+        if not matcher.complete:
             raise VerificationError(
                 "quorum not met: no complete assignment of roles to verified signers"
             )
 
-        return assignment
+        return matcher.assignment
 
     def _verify_artifact_or_dsse(
         self,

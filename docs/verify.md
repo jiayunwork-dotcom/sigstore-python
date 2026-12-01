@@ -100,7 +100,11 @@ $ sigstore verify quorum foo.txt \
     --bundle foo.txt.review.sigstore.json
 ```
 
-`--bundle` may be repeated to supply any number of bundles. On success the
+`--bundle` may be repeated to supply any number of bundles. Bundles are read
+one at a time, in the order given, and each file is read exactly once; the
+artifact (`FILE`) is streamed through the verifier rather than loaded into
+memory. Bundles that are malformed or fail verification are skipped, but a
+bundle (or the artifact) that cannot be *read* is an error. On success the
 role-to-identity assignment is written to stdout as JSON and the command exits
 with status `0`:
 
@@ -113,7 +117,36 @@ with status `0`:
 
 If the roles cannot all be filled, the command exits with status `1`. Invalid
 arguments, an invalid roles policy, or a file that cannot be read cause an exit
-status of `2`. Bundles that are malformed or fail verification are skipped.
+status of `2`; this includes a bundle read failure discovered after an earlier
+bundle already satisfied every role, in which case nothing is written to
+stdout. The assignment is only emitted after *all* bundles have been read.
+
+### Streaming verification from Python
+
+`Verifier.verify_quorum` accepts the artifact either as `bytes`, as a prehashed
+`Hashed` object, or as a binary stream that only exposes `read(size)`:
+
+```python
+from pathlib import Path
+
+from sigstore.verify import Verifier
+
+verifier = Verifier.production()
+with Path("foo.txt").open("rb") as input_:
+    assignment = verifier.verify_quorum(
+        input_,
+        (Bundle.from_json(p.read_bytes()) for p in bundle_paths),
+        roles,
+    )
+```
+
+The stream is hashed from its current position, in chunks of at most 128 KiB;
+it is never rewound, consumed with a single unbounded read, or closed. Short
+reads are followed by further reads until an empty read signals end-of-stream.
+`bundles` may be a one-pass iterable (e.g. a generator): each bundle is verified
+and released before the next one is retrieved, so only one bundle's body,
+certificate, and signature are held at a time. `OSError`s raised while reading
+the artifact or advancing the bundle iterator propagate unchanged.
 
 ## Verifying against a bundle
 
